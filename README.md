@@ -1,51 +1,55 @@
 <p align="center"><img src="assets/banner.svg" alt="SLY-J4CK4L"></p>
 
-# SLY-J4CK4L
+# SLY-J4CK4L v2
 
-One-button anonymisation for investigations: **debug → fix → VPN → Tor → proxies → proxy chain → kill switch → verify.**
-Terminal (numbered menu, same flow as DiGIT-Scrape) and GUI. Python 3.8+, stdlib only. Debian / Ubuntu / Kali.
+One command, one click: **preflight → auto-fix → VPN → Tor → proxies → lock-down → verify.**
+Python 3.8+, standard library only. Linux · Windows · macOS · Termux.
 
-## Quick start
 ```bash
-sudo python3 sly_j4ck4l.py            # numbered menu
-sudo python3 sly_j4ck4l.py --auto     # no prompts: everything, then verify
-sudo python3 sly_j4ck4l.py --gui      # big ENGAGE button
-sudo python3 sly_j4ck4l.py --stop     # disengage, restore normal networking
+python3 sly_j4ck4l.py --auto      # ONE COMMAND  (elevates itself: sudo / UAC)
+python3 sly_j4ck4l.py --gui       # ONE CLICK    (big ENGAGE button)   | or double-click SLY-J4CK4L.bat / .sh
+python3 sly_j4ck4l.py --stop      # disengage and restore the network
+python3 sly_j4ck4l.py --selftest  # offline self-test, no root needed
 ```
 
-## What AUTO does
-1. **Clean slate** – removes leftovers from any previous run.
-2. **Network debug & auto-fix** – default route, MTU, raw connectivity, DNS (restarts resolver, falls back to 9.9.9.9/1.1.1.1), clock skew (Tor/TLS break above ~2 min), captive portal, missing packages (apt), busy ports, Tor reachability (switches to bridges if blocked).
-3. **VPN** – WireGuard (`.conf`) or OpenVPN (`.ovpn`); checks traffic actually flows before continuing.
-4. **Proxies** – tests your list (and optionally public lists) concurrently, keeps the fastest working ones.
-5. **Tor** – private instance (SOCKS 9250 / control 9251 / DNS 9253 / Trans 9240), optional `--exit-country`.
-6. **Firewall** – Tor on: system-wide transparent routing + DNS capture + IPv6 block. VPN only: kill switch.
-7. **Verify** – exit IP, real IP hidden, `IsTor`, DNS, IPv6, firewall, VPN interface. JSON report via `--output`.
+## Layer order (fixed, best practice)
+`you → VPN → Tor → [proxies] → destination`
 
-Layering with everything on: `you → VPN → Tor (system-wide) → internet`. The proxy chain is app-level: `proxychains4 -f /var/lib/sly-j4ck4l/proxychains.conf <cmd>` (or `--run "<cmd>"`).
+| Layer | Why here |
+|---|---|
+| VPN first | Hides Tor use from your ISP/LAN. The VPN provider sees your real IP, so it is a *trust* hop, not the anonymity layer. |
+| Tor second | The anonymity layer. |
+| Proxies last | They only ever see the Tor exit. They are tested **through Tor**, so your IP never reaches them. `--entry-proxy` (trusted proxy *before* Tor) is available if you really want it. |
 
-**Fail-safe:** the firewall is locked only after Tor has bootstrapped / the VPN passes traffic. Any failure rolls everything back.
+## Zero-setup VPN
+No profile needed. Order tried: your own profiles → **Cloudflare WARP** (free WireGuard profile, keys generated locally, unofficial API) → **VPN Gate** public relays (volunteer-run, untrusted). Choose with `--vpn-provider {auto,warp,vpngate,own,none}`.
+Want a VPN you control? `--deploy-vpn root@your-vps` builds a WireGuard server over SSH and uses it first from then on.
 
-## Your own VPN
-```bash
-sudo python3 sly_j4ck4l.py --deploy-vpn root@your-vps     # generates keys, provisions WireGuard over ssh, imports sly-own.conf
-sudo python3 sly_j4ck4l.py --import-vpn provider.conf     # or bring any WireGuard/OpenVPN profile
-```
-OpenVPN profiles needing credentials: put `user` and `pass` on two lines in `/var/lib/sly-j4ck4l/vpn/<profile>.auth`.
+## Platform support
+| | Linux | Windows | macOS | Termux |
+|---|---|---|---|---|
+| Tor | ✔ | ✔ (installs Tor Browser's tor.exe via winget/choco/scoop) | ✔ (brew) | ✔ (pkg) |
+| VPN (WireGuard/OpenVPN) | ✔ | ✔ | ✔ | ✘ (needs root; use the Android VPN app) |
+| Lock-down | transparent Tor + DNS capture + IPv6 block / VPN kill switch | fail-closed Windows Firewall + system proxy | system SOCKS proxy + pf kill switch while VPN is up | none (SOCKS only) |
+| Chain proxy `socks5://127.0.0.1:9150` | ✔ | ✔ | ✔ | ✔ |
 
-## Files (`/var/lib/sly-j4ck4l/`)
-`proxies.txt` (`scheme://[user:pass@]host:port` per line) · `bridges.txt` (obfs4 bridge lines) · `vpn/` · `proxychains.conf` · `sly.log`
+Windows/macOS cannot redirect all traffic transparently, so apps must honour the system proxy (Firefox: "use system proxy"); on Windows everything else is **blocked** rather than leaked. If anything ever gets stuck, run `--stop` (Windows: restores your exported firewall policy).
+
+## What AUTO fixes by itself
+Default route, DNS (resolver restart → public fallback), clock skew, captive portal detection, missing packages (apt/dnf/pacman/zypper/apk/brew/winget/choco/scoop/pkg), Debian AppArmor profile confining `tor`, tor-geoipdb for `--exit-country`, busy ports, blocked Tor (bridges + fresh state retry), dead VPN endpoints (falls through to the next candidate), half-applied rules (rolls back). `--debug --output bundle.json` writes a support bundle (no keys or passwords).
+
+## Files (`/var/lib/sly-j4ck4l`, `%ProgramData%\sly-j4ck4l`, `~/.sly-j4ck4l` on Termux)
+`proxies.txt` · `bridges.txt` · `vpn/` · `chain.json` · `sly.log`
 
 ## Options
-`--no-vpn --no-tor --vpn NAME --fetch-public --keep N --exit-country CC --chain-type {dynamic,strict,random} --chain-order {tor-first,proxies-first} --no-transparent --no-killswitch --no-lan --output FILE --timeout N -v`
+`--no-vpn --no-tor --vpn NAME --vpn-provider P --vpn-country CC --fetch-public --keep N --exit-country CC --entry-proxy URL --chain-type {dynamic,strict} --no-transparent --no-killswitch --no-lan --output FILE --timeout N -v`
 
 ## OPSEC notes
-* **Public proxies are untrusted** (logging, tampering with cleartext). `--fetch-public` is opt-in; never log in to anything through them.
-* Tor transparent mode hides your IP, not your **browser fingerprint or accounts** – use Tor Browser / a clean profile for sensitive work.
-* VPN → Tor means the VPN provider sees you use Tor; Tor → VPN is not supported here. A self-hosted VPS is tied to you by its payment trail.
-* The GUI needs root on your display: the tool runs `xhost +SI:localuser:root` before elevating (Wayland uses XWayland).
+* Public proxies are untrusted; `--fetch-public` is opt-in and never used before Tor.
+* Tor hides your IP, not your browser fingerprint or accounts - use Tor Browser for sensitive browsing.
+* A free VPN is a third party that learns your real IP. Prefer `--deploy-vpn`.
 
 ## Legal
-For authorised investigations, research and privacy protection only. You are responsible for complying with the law and the terms of any service you use. Licensed Apache-2.0.
+For authorised investigations, research and privacy protection only. You are responsible for complying with the law and the terms of any service used (the WARP provisioning uses Cloudflare's unofficial client API). Apache-2.0.
 
 <p align="center"><img src="assets/logo.svg" width="160"></p>
