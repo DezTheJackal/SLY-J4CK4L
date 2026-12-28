@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/banner.svg" alt="SLY-J4CK4L"></p>
 
-# SLY-J4CK4L v2
+# SLY-J4CK4L v2.1
 
 One command, one click: **preflight → auto-fix → VPN → Tor → proxies → lock-down → verify.**
 Python 3.8+, standard library only. Linux · Windows · macOS · Termux.
@@ -35,6 +35,26 @@ Want a VPN you control? `--deploy-vpn root@your-vps` builds a WireGuard server o
 
 Windows/macOS cannot redirect all traffic transparently, so apps must honour the system proxy (Firefox: "use system proxy"); on Windows everything else is **blocked** rather than leaked. If anything ever gets stuck, run `--stop` (Windows: restores your exported firewall policy).
 
+
+## Investigator toolkit (v2.1)
+| Command | What it gives you |
+|---|---|
+| `--case NAME` | Names the investigation. Every engage / disengage / rotation / failure / browser launch / watchdog event is appended to a **hash-chained audit log**; Tor streams get **per-case circuit isolation**. |
+| `--case-report FILE` | Markdown timeline (UTC), exit IPs seen, chain-head SHA-256 for your client report. `--case-verify` proves the log was not edited. Email the head hash to the client to anchor it: the chain exposes edits, but anyone with root could rebuild it from scratch. |
+| `--browser` | Disposable browser that runs **as you, never root**: Tor Browser (through *your* Tor, behind the VPN) if installed, otherwise a throw-away hardened Firefox profile (SOCKS remote DNS, WebRTC/WebGL/geo off, resist-fingerprinting, UTC) in RAM, wiped on exit. |
+| `--rotate MIN` | New Tor identity every MIN minutes. A **watchdog** in the background daemon also restarts a dead Tor, reports a dropped VPN (desktop notification) and logs it to the case. |
+| `--opsec` | Read-only audit of what deanonymises you *outside* the network path: timezone, locale, hostname containing your name, Wi-Fi MAC randomisation, services exposed on the LAN, disk encryption. |
+| `--panic` | Burn: remove every layer, kill and wipe private browsers. |
+| `--exit-country de,nl` | Several exit countries. |
+| `--save-defaults` | Remember the options on this command line, so `--auto` alone is enough from then on. |
+
+## Troubleshooting engine (v2.1)
+* **Why did it fail?** Tor and VPN output is mapped to causes and fixes (clock skew, NOROUTE, blocked relays, TLS interception, AppArmor, missing WireGuard module, no TUN device, ...), shown right under the failure, included in `--debug --output bundle.json` and in the preflight when a recent Tor log has problems.
+* **Self-healing Tor start:** AppArmor patch → fresh state → bridges → upstream proxy (a corporate `HTTPS_PROXY` is used automatically when Tor is blocked) → any exit country.
+* **Silent VPN tunnel:** WireGuard is retried with MTU 1200 before the next candidate relay is tried.
+* **Anti-lockout:** if no traffic can be verified after the lock-down, AUTO tries a new circuit, restarts Tor, and then **rolls everything back** so you are never stranded (`--keep-locked` for the paranoid opposite). Failed runs are written to the case log.
+* `--selftest` (37 checks) runs offline without root on every OS.
+
 ## What AUTO fixes by itself
 Default route, DNS (resolver restart → public fallback), clock skew, captive portal detection, missing packages (apt/dnf/pacman/zypper/apk/brew/winget/choco/scoop/pkg), Debian AppArmor profile confining `tor`, tor-geoipdb for `--exit-country`, busy ports, blocked Tor (bridges + fresh state retry), dead VPN endpoints (falls through to the next candidate), half-applied rules (rolls back). `--debug --output bundle.json` writes a support bundle (no keys or passwords).
 
@@ -53,3 +73,4 @@ Default route, DNS (resolver restart → public fallback), clock skew, captive p
 For authorised investigations, research and privacy protection only. You are responsible for complying with the law and the terms of any service used (the WARP provisioning uses Cloudflare's unofficial client API). Apache-2.0.
 
 <p align="center"><img src="assets/logo.svg" width="160"></p>
+
