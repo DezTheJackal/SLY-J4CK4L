@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-SLY-J4CK4L v2  -  one-button anonymisation suite (VPN -> Tor -> proxy chain)
+SLY-J4CK4L v2.1  -  one-button anonymisation suite for investigators (VPN -> Tor -> proxy chain)
 Author  : DezTheJackal
 License : Apache-2.0
 
@@ -16,6 +16,12 @@ Usage
     python3 sly_j4ck4l.py --debug         # diagnostics + auto-fix only (add --output bundle.json for a support bundle)
     python3 sly_j4ck4l.py --status | --verify | --new-identity
     python3 sly_j4ck4l.py --selftest      # offline self-test (no root, no network)
+    python3 sly_j4ck4l.py --auto --case ACME-0042 --rotate 30   # tamper-evident case log + new Tor identity every 30 min
+    python3 sly_j4ck4l.py --browser       # disposable hardened browser (Tor Browser if installed) wiped on exit
+    python3 sly_j4ck4l.py --opsec         # read-only OPSEC audit (timezone, hostname, MAC, disk encryption, ...)
+    python3 sly_j4ck4l.py --case-report r.md   # connectivity timeline + hash-chain proof for your client report
+    python3 sly_j4ck4l.py --panic         # burn: tear everything down, kill + wipe private browsers
+    python3 sly_j4ck4l.py --auto --exit-country de,nl --save-defaults   # remember your options
     python3 sly_j4ck4l.py --import-vpn FILE | --import-proxies FILE | --deploy-vpn user@vps
     python3 sly_j4ck4l.py --run "curl https://api.ipify.org"   # run a command through the chain
     python3 sly_j4ck4l.py --auto --vpn-provider warp --exit-country de --output report.json
@@ -40,6 +46,7 @@ import argparse
 import base64
 import concurrent.futures as cf
 import csv
+import hashlib
 import json
 import os
 import platform
@@ -67,7 +74,7 @@ try:
 except ImportError:  # Windows
     pwd = None
 
-APP, VERSION, AUTHOR = "SLY-J4CK4L", "2.0.0", "DezTheJackal"
+APP, VERSION, AUTHOR = "SLY-J4CK4L", "2.1.0", "DezTheJackal"
 
 # --------------------------------------------------------------------------- #
 #  Platform detection + capabilities                                          #
@@ -101,10 +108,11 @@ CHAIN_HOP = {"scheme": "socks5", "host": "127.0.0.1", "port": CHAIN_PORT, "user"
 # paths are (re)assigned by init_paths() so the self-test can run in a temp dir
 STATE_DIR = VPN_DIR = TOR_DIR = STATE_FILE = PROXY_FILE = GOOD_FILE = BRIDGE_FILE = None
 CHAIN_FILE = PC_CONF = DNS_BAK = LOG_FILE = None
+CASES_DIR = CONFIG_FILE = CASE_FILE = None
 
 
 def init_paths(base=None):
-    global STATE_DIR, VPN_DIR, TOR_DIR, STATE_FILE, PROXY_FILE, GOOD_FILE, BRIDGE_FILE, CHAIN_FILE, PC_CONF, DNS_BAK, LOG_FILE
+    global STATE_DIR, VPN_DIR, TOR_DIR, STATE_FILE, PROXY_FILE, GOOD_FILE, BRIDGE_FILE, CHAIN_FILE, PC_CONF, DNS_BAK, LOG_FILE, CASES_DIR, CONFIG_FILE, CASE_FILE
     if base is None:
         if os.environ.get("SLY_HOME"):
             base = os.environ["SLY_HOME"]
@@ -121,6 +129,7 @@ def init_paths(base=None):
     STATE_FILE, PROXY_FILE, GOOD_FILE = STATE_DIR / "state.json", STATE_DIR / "proxies.txt", STATE_DIR / "proxies.good.json"
     BRIDGE_FILE, CHAIN_FILE, PC_CONF = STATE_DIR / "bridges.txt", STATE_DIR / "chain.json", STATE_DIR / "proxychains.conf"
     DNS_BAK, LOG_FILE = STATE_DIR / "resolv.bak.json", STATE_DIR / "sly.log"
+    CASES_DIR, CONFIG_FILE, CASE_FILE = STATE_DIR / "cases", STATE_DIR / "config.json", STATE_DIR / "current-case"
 
 
 init_paths()
@@ -172,7 +181,7 @@ def banner():
     logo = "\n".join("".join((C.YB + ch + C.B) if ch in "▄▀█" else ch for ch in line) for line in LOGO.splitlines())
     print(f"{C.B}{logo}{C.X}")
     print(f"{C.YB}{TITLE}{C.X}")
-    l1 = f"  VPN → TOR → PROXIES  ::  one-button anonymisation   v{VERSION}"
+    l1 = f"  VPN > TOR > PROXIES  ::  one-button anonymisation   v{VERSION}"
     l2 = f"  by {AUTHOR}  ::  {OS.upper()}  ::  authorised investigations only"
     print(f"{C.BB}  ╔{'═' * 72}╗{C.X}")
     print(f"{C.BB}  ║{C.Y}{l1.ljust(72)}{C.BB}║{C.X}")
@@ -426,8 +435,21 @@ def elevate(args):
     os.execvp("sudo", ["sudo", "-E", sys.executable] + sys.argv)
 
 
+def norm_countries(spec):
+    """'de, NL;us' -> ['de', 'nl', 'us'] (invalid codes dropped)."""
+    return [c.lower() for c in re.split(r"[,\s;]+", spec or "") if re.fullmatch(r"[A-Za-z]{2}", c)]
+
+
+def user_home():
+    """Home of the human behind sudo (reports/bundles belong to them, not root)."""
+    u = os.environ.get("SUDO_USER")
+    if u and not IS_WIN:
+        return Path(os.path.expanduser("~" + u))
+    return Path.home()
+
+
 def ensure_dirs():
-    for d in (STATE_DIR, VPN_DIR, TOR_DIR):
+    for d in (STATE_DIR, VPN_DIR, TOR_DIR, CASES_DIR):
         d.mkdir(parents=True, exist_ok=True)
     if not IS_WIN:
         os.chmod(STATE_DIR, 0o755)
@@ -831,7 +853,9 @@ class Diagnostics:
         self.add("dependencies", not missing, "all present" if not missing else f"missing: {', '.join(missing)}",
                  fixed and not missing, "install the listed tools manually, then re-run")
         # AppArmor (Debian/Ubuntu confine /usr/bin/tor to /var/lib/tor)
-        if OS == "linux" and Path("/etc/apparmor.d/system_tor").exists():
+        aa_on = Path("/sys/module/apparmor/parameters/enabled").exists() and \
+            Path("/sys/module/apparmor/parameters/enabled").read_text().strip() == "Y"
+        if OS == "linux" and aa_on and Path("/etc/apparmor.d/system_tor").exists():
             patched = "SLY-J4CK4L" in (Path("/etc/apparmor.d/local/system_tor").read_text()
                                        if Path("/etc/apparmor.d/local/system_tor").exists() else "")
             if not patched and fix:
@@ -866,6 +890,12 @@ class Diagnostics:
             self.add("IPv6", True, "disabled" if v6 == "1" else "enabled (SLY firewall blocks it)")
         if Lock.active():
             self.add("previous session", False, "SLY lock-down still active", hint="use Stop to clear it")
+        try:
+            recent = time.time() - (TOR_DIR / "tor.log").stat().st_mtime < 6 * 3600
+        except OSError:
+            recent = False
+        for cause, fix in (explain_log(Tor.log_tail(4000), TOR_PATTERNS, True) if recent else []):
+            self.add("Tor log analysis", False, cause, hint=fix)
         return self.finish()
 
     def finish(self):
@@ -935,8 +965,9 @@ class Tor:
             L.append(f"User {ident[0]}")
         for g, key in zip(geoip, ("GeoIPFile", "GeoIPv6File")):
             L.append(f"{key} {q(g)}")
-        if exit_country:
-            L += [f"ExitNodes {{{exit_country.lower()}}}", "StrictNodes 1"]
+        codes = norm_countries(exit_country)
+        if codes:
+            L += ["ExitNodes " + ",".join("{%s}" % c for c in codes), "StrictNodes 1"]
         if bridges and obfs:
             L += ["UseBridges 1", f"ClientTransportPlugin obfs4 exec {Path(obfs).as_posix()}"] + [f"Bridge {b}" for b in bridges]
         if entry_proxy:
@@ -976,7 +1007,8 @@ class Tor:
     @staticmethod
     def fix_apparmor():
         prof, local = Path("/etc/apparmor.d/system_tor"), Path("/etc/apparmor.d/local/system_tor")
-        if not prof.exists() or not shutil.which("apparmor_parser"):
+        if not prof.exists() or not shutil.which("apparmor_parser") or \
+                not Path("/sys/module/apparmor/parameters/enabled").exists():
             return False
         try:
             txt = local.read_text() if local.exists() else ""
@@ -1045,7 +1077,7 @@ class Tor:
             Tor.last_failure = "missing"
             err("tor binary not found")
             return False
-        if exit_country and not re.fullmatch(r"[A-Za-z]{2}", exit_country):
+        if exit_country and not norm_countries(exit_country):
             warn(f"ignoring invalid exit country {exit_country!r}")
             exit_country = None
         data = TOR_DIR / "data"
@@ -1112,29 +1144,50 @@ class Tor:
 
 
 def tor_with_recovery(o, blocked):
-    """Start Tor; on failure escalate: AppArmor patch -> fresh state -> bridges -> drop exit country."""
-    kw = dict(entry_proxy=getattr(o, "entry_proxy", None))
-    cc = getattr(o, "exit_country", None)
-    if Tor.start(cc, use_bridges=blocked, **kw):
-        return True
-    why = Tor.last_failure
-    if why in ("perm", "exited") and OS == "linux" and Tor.fix_apparmor():
+    """Start Tor; on failure escalate: AppArmor patch -> fresh state -> bridges -> drop exit country.
+    Returns the Tor.start() arguments that worked (so the watchdog can restart identically), or None."""
+    base = dict(exit_country=getattr(o, "exit_country", None), use_bridges=blocked,
+                entry_proxy=getattr(o, "entry_proxy", None))
+    if blocked and not base["entry_proxy"] and not Tor.bridges():
+        up = detect_upstream_proxy()
+        if up:
+            info("Tor looks blocked but a system proxy is configured - using it as Tor's upstream")
+            base["entry_proxy"] = up
+
+    def go(**over):
+        a = {**base, **over}
+        if not Tor.start(**a):
+            return None
+        a.pop("fresh", None)
+        return a
+
+    a = go()
+    if a:
+        return a
+    if Tor.last_failure in ("perm", "exited") and OS == "linux" and Tor.fix_apparmor():
         info("AppArmor profile patched - retrying")
-        if Tor.start(cc, use_bridges=blocked, **kw):
-            return True
+        a = go()
+        if a:
+            return a
     if Tor.last_failure in ("stalled", "timeout"):
         info("retrying with a fresh Tor state")
-        if Tor.start(cc, use_bridges=blocked, fresh=True, **kw):
-            return True
-    if Tor.bridges() and not blocked:
+        a = go(fresh=True)
+        if a:
+            return a
+    if Tor.bridges() and not base["use_bridges"]:
         warn("retrying through bridges")
-        if Tor.start(cc, use_bridges=True, **kw):
-            return True
-    if cc:
-        warn("exit country may be unavailable - retrying with any exit")
-        if Tor.start(None, use_bridges=blocked, **kw):
-            return True
-    return False
+        a = go(use_bridges=True)
+        if a:
+            return a
+    if base["exit_country"]:
+        warn("the requested exit country may be unavailable - retrying with any exit")
+        a = go(exit_country=None)
+        if a:
+            return a
+    step("Why did Tor fail?")
+    if not log_explain(Tor.log_tail(4000), TOR_PATTERNS, True):
+        info("   no specific cause found - see " + str(TOR_DIR / "tor.log"))
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -1288,7 +1341,7 @@ class VPN:
 
     # -- bring up / down ------------------------------------------------------
     @staticmethod
-    def up(profile, timeout=45):
+    def up(profile, timeout=45, _retry=False):
         profile = Path(profile)
         eps = VPN.endpoints(profile)
         if profile.suffix == ".conf":
@@ -1311,6 +1364,7 @@ class VPN:
                     rc, out = run(["wg-quick", "up", str(path)], 40)
             if rc != 0:
                 err(f"WireGuard failed: {out[-300:]}")
+                log_explain(out, VPN_PATTERNS)
                 return None
             iface = name
             if IS_MAC:  # wg-quick maps the name to a utunN device
@@ -1344,6 +1398,7 @@ class VPN:
                 time.sleep(1)
             if not up:
                 err("OpenVPN did not connect")
+                log_explain(log.read_text(errors="replace")[-3000:], VPN_PATTERNS)
                 VPN.down({"type": "ovpn"})
                 return None
             st = {"type": "ovpn", "iface": iface, "endpoints": eps, "profile": profile.name}
@@ -1355,6 +1410,14 @@ class VPN:
             time.sleep(2)
         err("VPN interface is up but no traffic passes (blocked endpoint / bad keys)")
         VPN.down(st)
+        if st["type"] == "wg" and not _retry:  # path-MTU trouble is the usual cause of a silent tunnel
+            info("retrying WireGuard with MTU 1200")
+            alt = VPN_DIR / ".mtu"
+            alt.mkdir(exist_ok=True)
+            p2 = alt / profile.name
+            p2.write_text(with_mtu(profile.read_text(), 1200))
+            secure_file(p2)
+            return VPN.up(p2, timeout, True)
         return None
 
     @staticmethod
@@ -1597,6 +1660,7 @@ class ChainServer:
                 return json.loads(CHAIN_FILE.read_text())
             except (OSError, ValueError):
                 return {"hops": [TOR_SOCKS], "type": "dynamic"}
+        threading.Thread(target=Watchdog.run_forever, daemon=True).start()
         ChainServer.loop(ChainServer.make_socket(), cfg)
 
     @staticmethod
@@ -1630,17 +1694,21 @@ class ChainServer:
 
 class Chain:
     @staticmethod
-    def write(proxies, tor=True, chain_type="dynamic"):
+    def write(proxies, tor=True, chain_type="dynamic", case=None, rotate_min=0):
         ensure_dirs()
-        hops = ([TOR_SOCKS] if tor else []) + list(proxies)
+        # SOCKS auth makes Tor give this case its own circuits (IsolateSOCKSAuth), separate from other apps/cases
+        tor_hop = {**TOR_SOCKS, "user": f"sly-{case}", "pw": "x"} if case else TOR_SOCKS
+        hops = ([tor_hop] if tor else []) + list(proxies)
         if not hops:
             return False
-        CHAIN_FILE.write_text(json.dumps({"hops": hops, "type": chain_type, "tor": tor}, indent=2))
+        CHAIN_FILE.write_text(json.dumps({"hops": hops, "type": chain_type, "tor": tor, "rotate_min": rotate_min,
+                                          "case": case}, indent=2))
         secure_file(CHAIN_FILE)
         pc = shutil.which("proxychains4") or shutil.which("proxychains")
         if pc:  # convenience for `proxychains4 <cmd>` users: one hop -> our chain proxy
             PC_CONF.write_text(f"strict_chain\nproxy_dns\nquiet_mode\n[ProxyList]\nsocks5 127.0.0.1 {CHAIN_PORT}\n")
-        ok(f"Chain: {' -> '.join(['you'] + [proxy_str(h) if h is not TOR_SOCKS else 'Tor' for h in hops])}  ({chain_type})")
+        names = ["Tor" if h["host"] == "127.0.0.1" and h["port"] == SOCKS_PORT else proxy_str(h) for h in hops]
+        ok(f"Chain: {' -> '.join(['you'] + names)}  ({chain_type})")
         return True
 
     @staticmethod
@@ -1947,7 +2015,10 @@ class Lock:
     def engage(mode, vpn_st, o):
         eps = vpn_st["endpoints"] if vpn_st else []
         if mode == "transparent":
-            LinuxFw.transparent(Tor.identity()[1], eps, o.lan)
+            ident = Tor.identity()
+            if not ident:
+                warn("no dedicated Tor user found - Tor runs as root, so ALL root processes bypass the Tor redirect")
+            LinuxFw.transparent(ident[1] if ident else 0, eps, o.lan)
         elif mode == "killswitch" and OS == "linux":
             LinuxFw.killswitch(vpn_st["iface"], eps, o.lan)
         elif mode == "killswitch" and OS == "macos":
@@ -1970,6 +2041,464 @@ class Lock:
 
 
 # --------------------------------------------------------------------------- #
+#  Troubleshooting engine                                                     #
+# --------------------------------------------------------------------------- #
+TOR_PATTERNS = [
+    (r"clock|skew|not yet valid|has expired", "the system clock is wrong",
+     "sync the clock (AUTO tries this); Tor and TLS need less than 2 minutes of skew"),
+    (r"permission denied|couldn.t open|can.t open", "Tor cannot read/write its files",
+     "AppArmor/SELinux or ownership: run --debug as root to patch the AppArmor profile"),
+    (r"address already in use", "a local port is taken", "stop the other Tor/proxy (or run --stop) and retry"),
+    (r"noroute|no route to host|network is unreachable", "no route to the Tor relays",
+     "another firewall/VPN is dropping traffic: check the default route and other kill switches"),
+    (r"connectrefused|connection refused", "relay connections are refused",
+     "the network actively blocks Tor: put obfs4 bridges into bridges.txt"),
+    (r"timeout|timed out|resource limit", "connections to relays time out",
+     "slow or filtered network: bridges help; otherwise retry on another network"),
+    (r"tls|ssl|handshake|certificate", "TLS handshake problems",
+     "possible DPI/interception (captive portal, corporate proxy): use bridges or --entry-proxy"),
+    (r"bridge", "bridge problem", "check the lines in bridges.txt (obfs4 ...) and that obfs4proxy is installed"),
+]
+VPN_PATTERNS = [
+    (r"handshake did not complete|no traffic|timed out|timeout", "the VPN endpoint is unreachable",
+     "UDP may be blocked: AUTO falls through to the next relay (OpenVPN/TCP via VPN Gate)"),
+    (r"operation not permitted|rtnetlink|protocol not supported|module", "kernel WireGuard module missing",
+     "install wireguard/wireguard-tools or use --vpn-provider vpngate (OpenVPN)"),
+    (r"auth_failed|authentication failed", "VPN credentials rejected",
+     "put 'user' and 'pass' on two lines in vpn/<profile>.auth"),
+    (r"resolvconf|resolvectl", "no resolvconf for the DNS= line", "handled automatically (profile retried without DNS)"),
+    (r"tls error|tls handshake failed", "TLS handshake with the relay failed", "relay offline or filtered: trying the next one"),
+    (r"tun/tap|/dev/net/tun|wintun|cannot allocate tun", "no TUN device",
+     "load the tun module (modprobe tun) or enable TUN in your container/VM"),
+]
+
+
+def explain_log(text, patterns=None, only_problems=False):
+    """Map raw tool output to [(cause, fix)]. only_problems restricts matching to warn/err lines (Tor notices are noisy)."""
+    patterns = patterns or TOR_PATTERNS
+    lines = text.splitlines()
+    if only_problems:
+        lines = [l for l in lines if re.search(r"\[(warn|err)\]", l, re.I)]
+    t = "\n".join(lines).lower()
+    return [(c, f) for pat, c, f in patterns if re.search(pat, t)]
+
+
+def log_explain(text, patterns=None, only_problems=False):
+    found = explain_log(text, patterns, only_problems)
+    for cause, fix in found:
+        info(f"   ↳ {cause}: {fix}")
+    return found
+
+
+def with_mtu(text, mtu):
+    """Set the WireGuard interface MTU in a profile."""
+    t = re.sub(r"(?im)^\s*MTU\s*=.*\n?", "", text)
+    return t.replace("[Interface]", f"[Interface]\nMTU = {mtu}", 1)
+
+
+def detect_upstream_proxy(env=None):
+    """A corporate/system proxy from the environment (never our own local one) that Tor can tunnel through."""
+    env = os.environ if env is None else env
+    for k in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"):
+        v = env.get(k)
+        p = parse_proxy(v, "http") if v else None
+        if p and p["host"] not in ("127.0.0.1", "localhost", "::1"):
+            return v if "://" in v else f"http://{v}"
+    return None
+
+
+def notify(title, msg):
+    """Best-effort desktop notification (never raises)."""
+    try:
+        user = os.environ.get("SUDO_USER")
+        if OS == "linux" and shutil.which("notify-send"):
+            cmd = ["notify-send", "-u", "critical", title, msg]
+            if os.geteuid() == 0 and user:
+                uid = pwd.getpwnam(user).pw_uid
+                cmd = ["sudo", "-u", user, "env", f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"] + cmd
+            run(cmd, 10)
+        elif OS == "macos":
+            cmd = ["osascript", "-e", f'display notification "{msg}" with title "{title}"']
+            run((["sudo", "-u", user] + cmd) if user and os.geteuid() == 0 else cmd, 10)
+        elif IS_WIN:
+            run(f'msg * /TIME:20 "{title}: {msg}"', 10)
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+#  Investigator toolkit                                                       #
+# --------------------------------------------------------------------------- #
+class Case:
+    """Per-investigation, hash-chained audit trail (what was anonymised, when, through which exit)."""
+
+    @staticmethod
+    def slug(name):
+        return re.sub(r"[^A-Za-z0-9_.-]+", "-", (name or "").strip())[:40].strip("-")
+
+    @staticmethod
+    def current():
+        try:
+            return Case.slug(CASE_FILE.read_text()) or None
+        except OSError:
+            return None
+
+    @staticmethod
+    def set(name):
+        s = Case.slug(name)
+        if not s:
+            raise ValueError("invalid case name")
+        ensure_dirs()
+        (CASES_DIR / s).mkdir(parents=True, exist_ok=True)
+        CASE_FILE.write_text(s)
+        return s
+
+    @staticmethod
+    def _hash(rec):
+        body = {k: rec[k] for k in ("ts", "event", "data", "prev")}
+        return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    @staticmethod
+    def log(event, **data):
+        name = Case.current()
+        if not name:
+            return
+        f = CASES_DIR / name / "audit.jsonl"
+        try:
+            prev = "0" * 64
+            if f.exists():
+                lines = f.read_text().splitlines()
+                if lines:
+                    prev = json.loads(lines[-1])["hash"]
+            rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": event, "data": data, "prev": prev}
+            rec["hash"] = Case._hash(rec)
+            with open(f, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        except (OSError, ValueError, KeyError) as e:
+            dbg(f"case log: {e}")
+
+    @staticmethod
+    def verify_chain(name=None):
+        """-> (intact, entries, head_hash, first_bad_index)"""
+        name = name or Case.current()
+        prev, n = "0" * 64, 0
+        f = CASES_DIR / name / "audit.jsonl" if name else None
+        if not f or not f.exists():
+            return True, 0, prev, None
+        for i, line in enumerate(f.read_text().splitlines()):
+            try:
+                rec = json.loads(line)
+                if rec.get("prev") != prev or rec.get("hash") != Case._hash(rec):
+                    return False, n, prev, i
+            except (ValueError, KeyError):
+                return False, n, prev, i
+            prev, n = rec["hash"], n + 1
+        return True, n, prev, None
+
+    @staticmethod
+    def report(name=None):
+        name = name or Case.current()
+        f = CASES_DIR / name / "audit.jsonl" if name else None
+        recs = [json.loads(l) for l in f.read_text().splitlines()] if f and f.exists() else []
+        good, n, head, bad = Case.verify_chain(name)
+        exits = sorted({r["data"].get("exit_ip") for r in recs if r["data"].get("exit_ip")})
+        L = [f"# Connectivity log - case {name}", "", f"- Tool: {APP} v{VERSION} on {OS}", f"- Entries: {n}",
+             f"- Hash chain: {'INTACT' if good else 'BROKEN at entry %s' % bad}", f"- Chain head (SHA-256): `{head}`",
+             f"- Exit IPs observed: {', '.join(exits) or 'none'}", "", "| UTC time | Event | Details |", "|---|---|---|"]
+        for r in recs:
+            L.append(f"| {r['ts']} | {r['event']} | " + ", ".join(f"{k}={v}" for k, v in r["data"].items()) + " |")
+        L += ["", "> Anchor the chain-head hash somewhere independent (e.g. email it to the client). The chain exposes",
+              "> edits to past entries, but anyone with root on this machine could rebuild it from scratch.", ""]
+        return "\n".join(L)
+
+
+class Browser:
+    """Disposable private browser: Tor Browser if installed, otherwise a hardened throw-away Firefox profile."""
+    PREFS = {
+        "network.proxy.type": 1, "network.proxy.socks": "127.0.0.1", "network.proxy.socks_port": CHAIN_PORT,
+        "network.proxy.socks_version": 5, "network.proxy.socks_remote_dns": True, "network.proxy.no_proxies_on": "",
+        "media.peerconnection.enabled": False, "privacy.resistFingerprinting": True, "privacy.firstparty.isolate": True,
+        "network.dns.disableIPv6": True, "geo.enabled": False, "webgl.disabled": True, "browser.send_pings": False,
+        "network.prefetch-next": False, "network.dns.disablePrefetch": True, "network.predictor.enabled": False,
+        "network.http.speculative-parallel-limit": 0, "toolkit.telemetry.enabled": False,
+        "datareporting.healthreport.uploadEnabled": False, "browser.safebrowsing.downloads.remote.enabled": False,
+        "browser.startup.homepage": "about:blank", "signon.rememberSignons": False, "browser.shell.checkDefaultBrowser": False,
+        "privacy.sanitize.sanitizeOnShutdown": True, "extensions.pocket.enabled": False,
+    }
+
+    @staticmethod
+    def userjs(port=CHAIN_PORT):
+        prefs = dict(Browser.PREFS)
+        prefs["network.proxy.socks_port"] = port
+        return "".join(f'user_pref("{k}", {json.dumps(v)});\n' for k, v in prefs.items())
+
+    @staticmethod
+    def find(prefer="auto"):
+        home, tb, fx = user_home(), [], []
+        if OS == "linux":
+            tb = [home / ".local/share/torbrowser/tbb/x86_64/tor-browser/Browser/start-tor-browser",
+                  Path("/opt/tor-browser/Browser/start-tor-browser")]
+            tb += list(home.glob("tor-browser*/Browser/start-tor-browser")) + list(home.glob("Downloads/tor-browser*/Browser/start-tor-browser"))
+        elif IS_MAC:
+            tb = [Path("/Applications/Tor Browser.app/Contents/MacOS/firefox")]
+            fx = ["/Applications/Firefox.app/Contents/MacOS/firefox"]
+        elif IS_WIN:
+            t = find_bin("tor")
+            tb = [Path(t).resolve().parent.parent.parent / "firefox.exe"] if t else []
+            fx = [str(Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Mozilla Firefox" / "firefox.exe")]
+        fx = [shutil.which(n) for n in ("firefox", "firefox-esr")] + fx
+        if prefer in ("auto", "tor", "torbrowser"):
+            for p in tb:
+                if Path(p).exists():
+                    return "torbrowser", str(p)
+        if prefer in ("auto", "firefox"):
+            for p in fx:
+                if p and Path(p).exists():
+                    return "firefox", str(p)
+        return None, None
+
+    @staticmethod
+    def launch(prefer="auto"):
+        kind, exe = Browser.find(prefer)
+        if not exe:
+            err("No browser found. Install Tor Browser (best fingerprint resistance) or Firefox.")
+            return False
+        if not Tor.pid():
+            err("Tor is not running - run AUTO first")
+            return False
+        env, prof = {"TZ": "UTC"}, None
+        if kind == "torbrowser":  # use OUR Tor (behind the VPN) instead of the bundled one
+            env.update({"TOR_SKIP_LAUNCH": "1", "TOR_SOCKS_HOST": "127.0.0.1", "TOR_SOCKS_PORT": str(SOCKS_PORT),
+                        "TOR_SKIP_CONTROLPORTTEST": "1", "TOR_NO_DISPLAY_NETWORK_SETTINGS": "1"})
+            cmd = [exe]
+        else:
+            if not ChainServer.running():
+                err("chain proxy is not running - run AUTO first")
+                return False
+            prof = Path(tempfile.mkdtemp(prefix="sly-ff-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None))
+            (prof / "user.js").write_text(Browser.userjs())
+            cmd = [exe, "-no-remote", "-profile", str(prof)]
+        user = os.environ.get("SUDO_USER")
+        if not IS_WIN and user and os.geteuid() == 0:  # never browse as root
+            pw = pwd.getpwnam(user)
+            if prof:
+                for p in [prof] + list(prof.iterdir()):
+                    os.chown(p, pw.pw_uid, pw.pw_gid)
+            e = {**env, "HOME": pw.pw_dir, "DISPLAY": os.environ.get("DISPLAY", ":0"),
+                 "XAUTHORITY": os.environ.get("XAUTHORITY", str(Path(pw.pw_dir) / ".Xauthority")),
+                 "XDG_RUNTIME_DIR": f"/run/user/{pw.pw_uid}"}
+            if os.environ.get("WAYLAND_DISPLAY"):
+                e["WAYLAND_DISPLAY"] = os.environ["WAYLAND_DISPLAY"]
+            cmd = ["sudo", "-u", user, "env"] + [f"{k}={v}" for k, v in e.items()] + cmd
+            if IS_MAC:
+                cmd = ["launchctl", "asuser", str(pw.pw_uid)] + cmd
+            proc_env = None
+        elif IS_WIN and is_admin():  # best effort: start unelevated
+            sets = "&& ".join(f"set {k}={v}" for k, v in env.items())
+            inner = f'cmd /c {sets}&& {subprocess.list2cmdline(cmd)}'.replace('"', '\\"')
+            cmd, proc_env = f'runas /trustlevel:0x20000 "{inner}"', None
+        else:
+            proc_env = {**os.environ, **env}
+        info(f"Launching {kind} through " + ("Tor" if kind == "torbrowser" else "the chain proxy") + " (private, wiped on exit)")
+        Case.log("browser", kind=kind)
+        try:
+            subprocess.Popen(cmd, env=proc_env).wait()
+        finally:
+            if prof:
+                shutil.rmtree(prof, ignore_errors=True)
+        ok("Browser closed" + (" - profile wiped" if prof else ""))
+        return True
+
+
+class Watchdog:
+    """Runs inside the chain daemon: heals Tor, reports VPN drops, rotates the Tor identity on a timer."""
+    MSG = {"tor_down": "Tor stopped - restarting (traffic stays blocked meanwhile)", "tor_restarted": "Tor restarted",
+           "tor_restart_failed": "Tor could not be restarted - run --auto", "rotated": "New Tor identity",
+           "vpn_down": "VPN dropped - the kill switch is holding; run --auto to reconnect"}
+
+    def __init__(self, expect_tor, tor_alive, restart_tor, newnym, vpn_up, notify_fn, rotate_min=0, clock=time.time):
+        self.expect_tor, self.tor_alive, self.restart_tor, self.newnym = expect_tor, tor_alive, restart_tor, newnym
+        self.vpn_up, self.notify_fn, self.rotate_min, self.clock = vpn_up, notify_fn, rotate_min, clock
+        self.last_rotate, self.vpn_reported = clock(), False
+
+    def step(self):
+        ev, now = [], self.clock()
+        if self.expect_tor and not self.tor_alive():
+            ev.append("tor_down")
+            ev.append("tor_restarted" if self.restart_tor() else "tor_restart_failed")
+            self.last_rotate = now
+        if self.vpn_up is not None:
+            if not self.vpn_up():
+                if not self.vpn_reported:
+                    ev.append("vpn_down")
+                    self.vpn_reported = True
+            else:
+                self.vpn_reported = False
+        if self.expect_tor and self.rotate_min and now - self.last_rotate >= self.rotate_min * 60:
+            if self.newnym():
+                ev.append("rotated")
+            self.last_rotate = now
+        for e in ev:
+            self.notify_fn(e)
+        return ev
+
+    @staticmethod
+    def from_state():
+        st = State.load()
+        try:
+            cfg = json.loads(CHAIN_FILE.read_text())
+        except (OSError, ValueError):
+            cfg = {}
+        vpn, args = st.get("vpn"), st.get("tor_args") or {}
+        vpn_check = (lambda: Path(f"/sys/class/net/{vpn['iface']}").exists()) if vpn and OS == "linux" else None
+
+        def notify_fn(e):
+            Case.log("watchdog", event=e)
+            notify(APP, Watchdog.MSG.get(e, e))
+        return Watchdog(bool(st.get("tor")), lambda: Tor.pid() is not None, lambda: Tor.start(**args),
+                        Tor.new_identity, vpn_check, notify_fn, int(cfg.get("rotate_min") or 0))
+
+    @staticmethod
+    def run_forever(interval=15):
+        wd = Watchdog.from_state()
+        while True:
+            time.sleep(interval)
+            try:
+                wd.step()
+            except Exception as e:
+                dbg(f"watchdog: {e}")
+
+
+def detect_timezone():
+    try:
+        if IS_WIN:
+            return run(["tzutil", "/g"])[1]
+        if IS_MAC:
+            m = re.search(r"zoneinfo/(.+)$", os.path.realpath("/etc/localtime"))
+            return m.group(1) if m else ""
+        rc, out = run(["timedatectl", "show", "-p", "Timezone", "--value"])
+        if rc == 0 and out:
+            return out
+        if Path("/etc/timezone").exists():
+            return Path("/etc/timezone").read_text().strip()
+    except Exception:
+        pass
+    return time.tzname[0]
+
+
+def parse_ss(out):
+    """`ss -ltnH` output -> sorted list of ports listening on all interfaces."""
+    ports = set()
+    for ln in out.splitlines():
+        parts = ln.split()
+        if len(parts) >= 4 and ":" in parts[3]:
+            addr, port = parts[3].rsplit(":", 1)
+            if addr in ("0.0.0.0", "*", "[::]", "::") and port.isdigit():
+                ports.add(int(port))
+    return sorted(ports)
+
+
+def opsec_audit():
+    """Read-only checklist of what could deanonymise you outside the network path."""
+    res = []
+    add = lambda name, good, detail, fix="": res.append({"name": name, "ok": good, "detail": detail, "fix": fix})
+    tz = detect_timezone()
+    add("timezone", tz in ("UTC", "Etc/UTC", "GMT", "Etc/GMT", "Coordinated Universal Time"), tz or "unknown",
+        "sites can read it; the private browser forces UTC and Tor Browser reports UTC itself")
+    lang = os.environ.get("LANG") or os.environ.get("LC_ALL") or ""
+    add("locale / language", lang == "" or lang.startswith(("en_US", "C", "POSIX")), lang or "unset",
+        "a rare locale narrows you down: use English (US) in the investigation browser")
+    host = socket.gethostname()
+    user = (os.environ.get("SUDO_USER") or os.environ.get("USER") or os.environ.get("USERNAME") or "").lower()
+    names = {user} if len(user) >= 3 else set()
+    if pwd and user:
+        try:
+            names |= {t.lower() for t in re.split(r"[\s,]+", pwd.getpwnam(user).pw_gecos) if len(t) >= 3}
+        except KeyError:
+            pass
+    leak = [n for n in names if n in host.lower()]
+    add("hostname", not leak, host + (f" (contains {leak[0]!r})" if leak else ""),
+        "hostnames are broadcast on local networks (DHCP/mDNS): use a neutral one")
+    if OS == "linux":
+        if shutil.which("nmcli"):
+            _, o = run(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"])
+            for name in [l.rsplit(":", 1)[0] for l in o.splitlines() if "wireless" in l]:
+                _, v = run(["nmcli", "-g", "802-11-wireless.cloned-mac-address", "connection", "show", name])
+                add(f"Wi-Fi MAC ({name})", v.strip() in ("random", "stable", "stable-ssid"), v.strip() or "hardware MAC",
+                    "nmcli connection modify <name> 802-11-wireless.cloned-mac-address random")
+        rc, o = run(["ss", "-ltnH"])
+        if rc == 0:
+            ports = parse_ss(o)
+            add("services exposed to the network", not ports, f"listening on all interfaces: {ports}" if ports else "none",
+                "bind them to 127.0.0.1 or firewall them on untrusted networks")
+        rc, o = run(["lsblk", "-rno", "TYPE"])
+        if rc == 0:
+            add("disk encryption", "crypt" in o.split(), "LUKS volume present" if "crypt" in o.split() else "no encrypted volume",
+                "case data should live on an encrypted disk (LUKS)")
+    elif IS_MAC:
+        _, o = run(["fdesetup", "status"])
+        add("disk encryption", "On" in o, o.strip()[:60], "enable FileVault")
+    elif IS_WIN:
+        _, o = run("manage-bde -status C:")
+        add("disk encryption", "Protection On" in o, "BitLocker on" if "Protection On" in o else "BitLocker off/unknown",
+            "enable BitLocker")
+    up = detect_upstream_proxy()
+    add("proxy environment", True, f"system proxy {up}" if up else "none")
+    return res
+
+
+def print_opsec(findings=None):
+    findings = findings if findings is not None else opsec_audit()
+    step("OPSEC audit (read-only)")
+    for f in findings:
+        (ok if f["ok"] else warn)(f"{f['name']:<28} {f['detail']}")
+        if not f["ok"] and f["fix"]:
+            info(f"   ↳ {f['fix']}")
+    bad = sum(1 for f in findings if not f["ok"])
+    (ok if not bad else warn)(f"{len(findings) - bad}/{len(findings)} checks clean")
+    return findings
+
+
+def wipe_private_browsers():
+    n = 0
+    if not IS_WIN:
+        run(["pkill", "-f", "sly-ff-"])
+    for base in {Path("/dev/shm"), Path(tempfile.gettempdir())}:
+        if base.exists():
+            for d in base.glob("sly-ff-*"):
+                shutil.rmtree(d, ignore_errors=True)
+                n += 1
+    return n
+
+
+def panic():
+    """Burn: tear every layer down, kill and wipe private browsers."""
+    step("PANIC")
+    Case.log("panic")
+    stop_all(quiet=True)
+    n = wipe_private_browsers()
+    ok(f"All layers removed, {n} private browser profile(s) wiped")
+
+
+CONFIG_KEYS = ("vpn_provider", "vpn_country", "exit_country", "entry_proxy", "chain_type", "keep", "rotate",
+               "fetch_public", "no_vpn", "no_tor", "no_transparent", "no_killswitch", "lan", "timeout", "keep_locked")
+
+
+def load_config():
+    try:
+        d = json.loads(CONFIG_FILE.read_text())
+        return {k: v for k, v in d.items() if k in CONFIG_KEYS}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def save_config(args):
+    ensure_dirs()
+    CONFIG_FILE.write_text(json.dumps({k: getattr(args, k) for k in CONFIG_KEYS if hasattr(args, k)}, indent=2))
+    ok(f"Defaults saved to {CONFIG_FILE} (use --reset-defaults to forget them)")
+
+
+# --------------------------------------------------------------------------- #
 #  Orchestration                                                              #
 # --------------------------------------------------------------------------- #
 def stop_all(quiet=False):
@@ -1984,6 +2513,7 @@ def stop_all(quiet=False):
     dns_restore()
     State.clear()
     if not quiet:
+        Case.log("disengage")
         ok("All anonymisation layers removed - normal networking restored")
 
 
@@ -2039,16 +2569,31 @@ def support_bundle(path):
     d = Diagnostics(argparse.Namespace(timeout=15, no_tor=False, no_vpn=False, vpn_provider="auto"))
     res = d.run_all(fix=False)
     bundle = {"version": VERSION, "os": OS, "platform": platform.platform(), "python": sys.version,
-              "diagnostics": res["checks"], "state": State.load(), "tor_log_tail": Tor.log_tail(1500),
+              "diagnostics": res["checks"], "state": State.load(), "tor_log_tail": Tor.log_tail(1500), "tor_log_analysis": explain_log(Tor.log_tail(4000), TOR_PATTERNS, True),
+              "opsec": opsec_audit(),
               "recent_log": Log.history[-120:]}
     Path(path).write_text(json.dumps(bundle, indent=2))
     ok(f"Support bundle written to {path} (contains no keys or proxy passwords)")
 
 
+def recover_connectivity(state, real_ip):
+    """After lock-down but no verified traffic: new circuit, then a full Tor restart."""
+    info("Trying a new Tor circuit...")
+    Tor.new_identity()
+    time.sleep(8)
+    res = verify(real_ip)
+    if not res.get("exit_ip") and state.get("tor_args") is not None:
+        info("Restarting Tor...")
+        if Tor.start(**state["tor_args"], wait=90):
+            res = verify(real_ip)
+    return res
+
+
 def auto_anonymise(o):
     """The one-button pipeline. Returns the report dict (or None on failure)."""
     ensure_dirs()
-    report = {"started": time.strftime("%F %T"), "version": VERSION, "os": OS}
+    case = Case.current()
+    report = {"started": time.strftime("%F %T"), "version": VERSION, "os": OS, "case": case}
     try:
         step("1/7  Clean slate")
         stop_all(quiet=True)
@@ -2057,10 +2602,11 @@ def auto_anonymise(o):
         report["diagnostics"] = diag["checks"]
         if not diag["net_ok"]:
             err("No working internet connection - cannot anonymise. Fix connectivity and retry (see hints above).")
+            Case.log("engage_failed", reason="no connectivity")
             return None
         real_ip = get_ip(timeout=o.timeout)
         info(f"Current (real) public IP: {real_ip}")
-        state = {"started": report["started"], "os": OS, "tor": False, "lock": "none"}
+        state = {"started": report["started"], "os": OS, "tor": False, "lock": "none", "case": case}
 
         step("3/7  VPN  (layer 1 - hides Tor from your ISP/LAN)")
         vpn_st = None
@@ -2077,12 +2623,15 @@ def auto_anonymise(o):
         if o.no_tor:
             info("Tor skipped (--no-tor)")
         else:
-            tor_ok = tor_with_recovery(o, diag["tor_blocked"])
+            args = tor_with_recovery(o, diag["tor_blocked"])
+            tor_ok = bool(args)
+            state["tor_args"] = args
             if not tor_ok:
                 Tor.stop()
                 if not vpn_st:
                     err("Tor failed and no VPN is active - restoring normal network (nothing was locked down).")
                     stop_all(quiet=True)
+                    Case.log("engage_failed", reason="tor", cause=(Tor.last_failure or "unknown"))
                     return None
                 warn("Continuing with VPN only (NOT anonymous - Tor failed)")
         state["tor"] = tor_ok
@@ -2096,7 +2645,8 @@ def auto_anonymise(o):
         if not proxies:
             info("No proxies configured (use --import-proxies FILE or --fetch-public) - chain = Tor only")
         report["proxies"] = [proxy_str(p) for p in good]
-        if Chain.write(good, tor=tor_ok, chain_type=o.chain_type):
+        State.save(state)
+        if Chain.write(good, tor=tor_ok, chain_type=o.chain_type, case=case, rotate_min=getattr(o, "rotate", 0)):
             ChainServer.start()
 
         step("6/7  Lock-down")
@@ -2112,6 +2662,18 @@ def auto_anonymise(o):
 
         step("7/7  Verify")
         res = verify(real_ip)
+        if tor_ok and mode != "none" and not res.get("exit_ip"):
+            warn("No verified traffic through the lock-down - attempting recovery")
+            res = recover_connectivity(state, real_ip)
+            if not res.get("exit_ip"):
+                log_explain(Tor.log_tail(3000), TOR_PATTERNS, True)
+                if getattr(o, "keep_locked", False):
+                    err("Still no connectivity - staying locked as requested (--keep-locked). Use --stop to release.")
+                else:
+                    err("Could not verify connectivity - rolling back so you are not stranded.")
+                    stop_all(quiet=True)
+                    Case.log("engage_failed", reason="no verified traffic after lock-down")
+                    return None
         report["verification"] = res
         report["mode"] = "+".join(x for x, f in (("vpn", vpn_st), ("tor", tor_ok), ("proxies", good)) if f)
         if ChainServer.running():
@@ -2119,6 +2681,14 @@ def auto_anonymise(o):
         leaked = res.get("real_ip_hidden") is False
         (err if leaked else ok)("REAL IP STILL VISIBLE - check the log above" if leaked
                                 else f"ANONYMISED  ::  {report['mode'] or 'no layers'}  ::  exit {res['exit_ip']}")
+        Case.log("engage", mode=report["mode"], lock=mode, exit_ip=res.get("exit_ip"), vpn=(vpn_st or {}).get("profile"),
+                 proxies=len(good), os=OS, tor_is_exit=res.get("is_tor"))
+        step("Next")
+        info(f"Private browser : python3 {Path(__file__).name} --browser")
+        info(f"Apps / scripts  : socks5h://127.0.0.1:{CHAIN_PORT}   (or --run \"<command>\")")
+        info(f"New identity    : --new-identity" + (f"   (auto every {o.rotate} min)" if getattr(o, "rotate", 0) else ""))
+        info(f"Case log        : {case or 'none - use --case NAME for a tamper-evident audit trail'}")
+        info("Disengage       : --stop      Emergency: --panic")
         if o.output:
             Path(o.output).write_text(json.dumps(report, indent=2))
             ok(f"Report written to {o.output}")
@@ -2126,9 +2696,11 @@ def auto_anonymise(o):
     except KeyboardInterrupt:
         warn("Interrupted - rolling back")
         stop_all(quiet=True)
+        Case.log("engage_failed", reason="interrupted")
     except Exception as e:  # fail safe: never leave a half-locked network behind
         err(f"Unexpected error: {e} - rolling back")
         stop_all(quiet=True)
+        Case.log("engage_failed", reason=f"error: {e}")
     return None
 
 
@@ -2268,6 +2840,71 @@ def run_selftest():
         init_paths(old)
         shutil.rmtree(tmp, ignore_errors=True)
     check("pid_alive(self) / dead pid", pid_alive(os.getpid()) and not pid_alive(2 ** 22 + 12345))
+    # troubleshooting engine
+    tor_log = ("Dec 13 [notice] Bootstrapped 5% (conn_dir): Connecting\nDec 13 [warn] Problem bootstrapping. Stuck at 10%: "
+               "Finishing handshake with directory server. (DONE; NOROUTE; count 1)\nDec 13 [warn] Our clock is 5 hours behind")
+    causes = [c for c, _ in explain_log(tor_log, TOR_PATTERNS, True)]
+    check("explain_log: NOROUTE + clock skew found", any("route" in c for c in causes) and any("clock" in c for c in causes))
+    check("explain_log: ignores noisy notices", explain_log("[notice] Opened Socks listener, timeout 30 seconds", TOR_PATTERNS, True) == [])
+    check("explain_log: VPN RTNETLINK", any("kernel" in c for c, _ in explain_log("RTNETLINK answers: Operation not permitted", VPN_PATTERNS)))
+    check("with_mtu rewrites/inserts MTU", "MTU = 1200" in with_mtu("[Interface]\nMTU = 1420\nAddress = 1.2.3.4/32\n", 1200)
+          and "1420" not in with_mtu("[Interface]\nMTU = 1420\n", 1200))
+    check("norm_countries + torrc ExitNodes list", norm_countries("de, NL;usa;x1") == ["de", "nl"]
+          and "ExitNodes {de},{nl}" in Tor.build_torrc("/d", "/l", "/p", exit_country="de,nl"))
+    check("detect_upstream_proxy ignores our own localhost proxy",
+          detect_upstream_proxy({"HTTPS_PROXY": "http://10.1.1.1:3128"}) == "http://10.1.1.1:3128"
+          and detect_upstream_proxy({"ALL_PROXY": "socks5h://127.0.0.1:9150"}) is None)
+    check("parse_ss exposed ports", parse_ss("LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\nLISTEN 0 5 127.0.0.1:631 0.0.0.0:*\nLISTEN 0 5 [::]:8080 [::]:*") == [22, 8080])
+    check("Browser user.js: SOCKS remote DNS, WebRTC off, RFP",
+          all(x in Browser.userjs(9150) for x in ('"network.proxy.socks_remote_dns", true', '"media.peerconnection.enabled", false',
+                                                  '"privacy.resistFingerprinting", true', '"network.proxy.socks_port", 9150')))
+    # watchdog (fakes)
+    clock, alive, vpn, calls = {"t": 0}, {"v": False}, {"v": True}, {"restart": 0, "nym": 0, "ev": []}
+
+    def restart():
+        calls["restart"] += 1
+        alive["v"] = True
+        return True
+
+    def nym():
+        calls["nym"] += 1
+        return True
+    wd = Watchdog(True, lambda: alive["v"], restart, nym, lambda: vpn["v"], calls["ev"].append, 1, lambda: clock["t"])
+    e1, e2 = wd.step(), wd.step()
+    vpn["v"] = False
+    e3, e4 = wd.step(), wd.step()
+    clock["t"] = 61
+    e5 = wd.step()
+    check("watchdog: restarts dead Tor once", e1 == ["tor_down", "tor_restarted"] and e2 == [] and calls["restart"] == 1)
+    check("watchdog: reports VPN drop once", e3 == ["vpn_down"] and e4 == [])
+    check("watchdog: rotates identity on schedule", "rotated" in e5 and calls["nym"] == 1)
+    # cases, config, chain isolation (temp dir)
+    old, tmp = STATE_DIR, tempfile.mkdtemp()
+    try:
+        init_paths(tmp)
+        ensure_dirs()
+        Case.set("ACME 0042!")
+        Case.log("engage", exit_ip="203.0.113.5", mode="tor")
+        Case.log("rotated")
+        Case.log("disengage")
+        good, n, head, bad = Case.verify_chain()
+        check("case audit log: hash chain intact", Case.current() == "ACME-0042" and good and n == 3 and len(head) == 64)
+        f = CASES_DIR / "ACME-0042" / "audit.jsonl"
+        lines = f.read_text().splitlines()
+        lines[1] = lines[1].replace("rotated", "nothing-to-see")
+        f.write_text("\n".join(lines) + "\n")
+        good2, _, _, bad2 = Case.verify_chain()
+        check("case audit log: tampering detected", not good2 and bad2 == 1)
+        check("case report mentions exit IP and BROKEN chain", "203.0.113.5" in Case.report() and "BROKEN" in Case.report())
+        Chain.write([], True, "dynamic", case="ACME-0042", rotate_min=30)
+        cfgj = json.loads(CHAIN_FILE.read_text())
+        check("chain.json: per-case Tor stream isolation + rotation", cfgj["hops"][0]["user"] == "sly-ACME-0042" and cfgj["rotate_min"] == 30)
+        save_config(argparse.Namespace(exit_country="de", keep=7, lan=False, bogus=1))
+        check("config save/load round-trip", load_config() == {"exit_country": "de", "keep": 7, "lan": False})
+    finally:
+        init_paths(old)
+        shutil.rmtree(tmp, ignore_errors=True)
+    check("opsec audit runs and returns findings", len(opsec_audit()) >= 3)
     bad = results.count(False)
     print(f"\n{len(results) - bad}/{len(results)} passed")
     return bad
@@ -2298,7 +2935,9 @@ def menu(d):
              ("Tor controls", "3"), ("VPN controls (auto / import / own VPS)", "4"), ("Proxies (import / fetch / test)", "5"),
              ("Chain proxy (test / run a command through it)", "6"), ("Status & leak test", "7"),
              ("Export support bundle", "8"), ("STOP everything & restore network", "9"), ("Launch GUI", "10"),
-             ("Offline self-test", "11")]
+             ("Offline self-test", "11"),
+             ("Case: name / report / verify audit log", "12"), ("Private browser (disposable)", "13"),
+             ("OPSEC audit", "14"), ("PANIC - burn everything", "15")]
     while True:
         print(f"{C.YB}  ┌─ MAIN MENU {'─' * 52}{C.X}")
         for t, n in items:
@@ -2363,6 +3002,23 @@ def menu(d):
                 launch_gui(d)
             elif c == "11":
                 run_selftest()
+            elif c == "12":
+                s = submenu("CASE", ["Set / create case", "Write report", "Verify audit-log chain"])
+                if s == "1":
+                    ok(f"Current case: {Case.set(ask('Case name'))}")
+                elif s == "2":
+                    out = ask("Output file", str(user_home() / f"{Case.current() or 'case'}-report.md"))
+                    Path(out).write_text(Case.report())
+                    ok(f"Report written to {out}")
+                elif s == "3":
+                    good, n, head, bad = Case.verify_chain()
+                    (ok if good else err)(f"{n} entries, head {head}" if good else f"chain BROKEN at entry {bad}")
+            elif c == "13":
+                Browser.launch()
+            elif c == "14":
+                print_opsec()
+            elif c == "15":
+                panic()
             elif c == "0":
                 break
         except KeyboardInterrupt:
@@ -2424,6 +3080,16 @@ def launch_gui(defaults):
     tk.Label(row, text="Exit:", bg=NAVY, fg=CYAN, font=mono).pack(side="left")
     cc = tk.Entry(row, width=4, bg="#101a3a", fg=YELLOW, insertbackground=YELLOW, font=mono)
     cc.pack(side="left", padx=4)
+    row2 = tk.Frame(left, bg=NAVY)
+    row2.pack(fill="x", pady=2)
+    tk.Label(row2, text="Case:", bg=NAVY, fg=CYAN, font=mono).pack(side="left")
+    case_e = tk.Entry(row2, width=13, bg="#101a3a", fg=YELLOW, insertbackground=YELLOW, font=mono)
+    case_e.insert(0, Case.current() or "")
+    case_e.pack(side="left", padx=4)
+    tk.Label(row2, text="Rotate min:", bg=NAVY, fg=CYAN, font=mono).pack(side="left")
+    rot_e = tk.Entry(row2, width=3, bg="#101a3a", fg=YELLOW, insertbackground=YELLOW, font=mono)
+    rot_e.insert(0, "0")
+    rot_e.pack(side="left", padx=4)
 
     buttons = []
 
@@ -2455,6 +3121,12 @@ def launch_gui(defaults):
         o.no_transparent = o.no_killswitch = not opts["System-wide lock-down"].get()
         o.fetch_public, o.lan = opts["Fetch PUBLIC proxies (untrusted)"].get(), opts["Allow LAN access"].get()
         o.vpn_provider, o.exit_country = prov.get(), cc.get().strip() or None
+        try:
+            o.rotate = int(rot_e.get() or 0)
+        except ValueError:
+            o.rotate = 0
+        if case_e.get().strip():
+            Case.set(case_e.get())
         return o
 
     def engage():
@@ -2480,7 +3152,12 @@ def launch_gui(defaults):
     mkbtn("Import proxy list…", lambda: pick("Proxy list", Proxies.import_file))
     mkbtn("Deploy MY OWN VPN (ssh)…", lambda: (lambda t: t and bg_task(lambda: VPN.deploy_own(t)))(
         simpledialog.askstring("Own VPN", "ssh target (e.g. root@1.2.3.4):")))
-    mkbtn("Export support bundle…", lambda: bg_task(lambda: support_bundle(str(Path.home() / "sly-bundle.json"))))
+    mkbtn("Export support bundle…", lambda: bg_task(lambda: support_bundle(str(user_home() / "sly-bundle.json"))))
+    mkbtn("Private browser (disposable)", lambda: bg_task(Browser.launch))
+    mkbtn("OPSEC audit", lambda: bg_task(print_opsec))
+    mkbtn("Case report → home folder", lambda: bg_task(lambda: (lambda p: (p.write_text(Case.report()), ok(f"Report written to {p}")))(
+        user_home() / f"{Case.current() or 'case'}-report.md")))
+    mkbtn("PANIC (burn everything)", lambda: bg_task(panic), "#b00020", "white")
 
     stat = tk.Frame(left, bg=NAVY)
     stat.pack(fill="x", pady=8)
@@ -2547,6 +3224,13 @@ def build_parser():
     a.add_argument("--import-proxies", metavar="FILE", help="import proxy list (scheme://[user:pass@]host:port)")
     a.add_argument("--deploy-vpn", metavar="USER@HOST", help="build your own WireGuard VPN on a VPS you control")
     a.add_argument("--run", metavar="CMD", help="run a command through the chain proxy")
+    a.add_argument("--browser", nargs="?", const="auto", metavar="KIND", help="disposable private browser (auto|tor|firefox)")
+    a.add_argument("--opsec", action="store_true", help="read-only OPSEC audit")
+    a.add_argument("--panic", action="store_true", help="tear everything down and wipe private browsers")
+    a.add_argument("--case-report", nargs="?", const="-", metavar="FILE", help="write the case timeline (default: stdout)")
+    a.add_argument("--case-verify", action="store_true", help="verify the audit-log hash chain")
+    a.add_argument("--save-defaults", action="store_true", help="remember the options given on this command line")
+    a.add_argument("--reset-defaults", action="store_true", help="forget saved defaults")
     o = p.add_argument_group("options")
     o.add_argument("--no-vpn", action="store_true", help="skip VPN layer")
     o.add_argument("--no-tor", action="store_true", help="skip Tor layer")
@@ -2556,9 +3240,12 @@ def build_parser():
     o.add_argument("--vpn-country", metavar="CC", help="preferred VPN Gate country code")
     o.add_argument("--fetch-public", action="store_true", help="also test public proxy lists (UNTRUSTED, via Tor)")
     o.add_argument("--keep", type=int, default=5, help="proxies to keep in the chain (default 5)")
-    o.add_argument("--exit-country", metavar="CC", help="Tor exit country code, e.g. de")
+    o.add_argument("--exit-country", metavar="CC", help="Tor exit country code(s), e.g. de or de,nl")
     o.add_argument("--entry-proxy", metavar="URL", help="TRUSTED proxy placed BEFORE Tor (Tor's Socks5Proxy/HTTPSProxy)")
     o.add_argument("--chain-type", choices=["dynamic", "strict"], default="dynamic")
+    o.add_argument("--case", metavar="NAME", help="investigation/case name for the tamper-evident audit log")
+    o.add_argument("--rotate", type=int, default=0, metavar="MIN", help="new Tor identity every MIN minutes (0 = off)")
+    o.add_argument("--keep-locked", action="store_true", help="stay locked down even if connectivity cannot be verified")
     o.add_argument("--no-transparent", action="store_true", help="Linux: Tor as SOCKS only (no system-wide redirect)")
     o.add_argument("--no-killswitch", action="store_true", help="do not lock the firewall")
     o.add_argument("--no-lan", dest="lan", action="store_false", help="block LAN access while anonymised")
@@ -2572,10 +3259,13 @@ def build_parser():
 
 
 def main():
-    args = build_parser().parse_args()
+    pre = build_parser().parse_known_args()[0]
+    if pre.state_dir:
+        init_paths(pre.state_dir)
+    parser = build_parser()
+    parser.set_defaults(**load_config())
+    args = parser.parse_args()
     Log.verbose = args.verbose
-    if args.state_dir:
-        init_paths(args.state_dir)
     if args.selftest:
         sys.exit(1 if run_selftest() else 0)
     if args.chain_server:
@@ -2586,9 +3276,39 @@ def main():
         args.gui = True
     elevate(args)
     ensure_dirs()
+    if args.reset_defaults:
+        try:
+            CONFIG_FILE.unlink()
+        except OSError:
+            pass
+        ok("Saved defaults removed")
+        return
+    if args.case:
+        ok(f"Case: {Case.set(args.case)}")
+    if args.save_defaults:
+        save_config(args)
+        if not (args.auto or args.gui):
+            return
     try:
         if args.gui:
             launch_gui(args)
+        elif args.panic:
+            panic()
+        elif args.opsec:
+            print_opsec()
+        elif args.browser:
+            sys.exit(0 if Browser.launch(args.browser) else 1)
+        elif args.case_report is not None:
+            text = Case.report()
+            if args.case_report == "-":
+                print(text)
+            else:
+                Path(args.case_report).write_text(text)
+                ok(f"Case report written to {args.case_report}")
+        elif args.case_verify:
+            good, n, head, bad = Case.verify_chain()
+            (ok if good else err)(f"audit log intact: {n} entries, head {head}" if good else f"audit log BROKEN at entry {bad}")
+            sys.exit(0 if good else 1)
         elif args.import_vpn:
             VPN.import_profile(args.import_vpn)
         elif args.import_proxies:
@@ -2597,10 +3317,7 @@ def main():
             VPN.deploy_own(args.deploy_vpn)
         elif args.auto:
             banner()
-            res = auto_anonymise(args)
-            if args.elevated:
-                input("\nPress Enter to close...")
-            sys.exit(0 if res else 1)
+            sys.exit(0 if auto_anonymise(args) else 1)
         elif args.debug:
             banner()
             if args.output:
@@ -2621,6 +3338,12 @@ def main():
             menu(args)
     except KeyboardInterrupt:
         print()
+    finally:
+        if args.elevated and not args.gui:  # the UAC-spawned console would close before you can read it
+            try:
+                input("\nPress Enter to close...")
+            except EOFError:
+                pass
 
 
 if __name__ == "__main__":
